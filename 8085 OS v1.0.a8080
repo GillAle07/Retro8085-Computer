@@ -667,10 +667,12 @@ WRITE_ROW_STR:
 WRS_MUL:    MOV A, C
             ORA A
             JZ WRS_MUL_DONE
+            PUSH B
             LXI B, SCREEN_W
             XCHG
             DAD B
             XCHG
+            POP B
             DCR C
             JMP WRS_MUL
 WRS_MUL_DONE:
@@ -955,7 +957,10 @@ BRL_NOCONV:
             MOV M, A
             INX H
             INR C
+            PUSH B
             CALL PRINT_CHAR
+            POP B
+            MOV A, C                ; enforce limit using buffered length
             CPI 63
             JC BRL_LOOP             ; max 63 chars
             JMP BRL_DONE
@@ -1005,6 +1010,7 @@ BRL_ESC:
             MVI A, 0xFF
             STA BERR_CODE
             MVI M, 0
+            XRA A
             STA BINPUT_LEN
             RET
 BRL_DONE:
@@ -1174,6 +1180,9 @@ SKIP_SPACES_HL:
 ; --- PARSE_INT16_HL: parse decimal integer at HL, return value in DE, HL advanced ---
 PARSE_INT16_HL:
             LXI D, 0
+            XRA A
+            STA BTMP1
+            STA BTMP1+1
 PI16_LOOP:  MOV A, M
             CPI '0'
             JC PI16_DONE
@@ -1507,8 +1516,8 @@ SIF_TEST_LT: JM SIF_TRUE
 SIF_TEST_LE: JM SIF_TRUE
             JZ SIF_TRUE
             JMP SIF_FALSE
-SIF_TEST_GT: JP SIF_TRUE
-            JZ SIF_FALSE
+SIF_TEST_GT: JZ SIF_FALSE
+            JP SIF_TRUE
             JMP SIF_FALSE
 SIF_TRUE:
             ; skip THEN keyword
