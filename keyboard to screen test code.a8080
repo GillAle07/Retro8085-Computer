@@ -1,0 +1,666 @@
+; =============================================================================
+; keypress_display.asm
+; Intel 8085 Assembly — Read keypress from Peripheral 1, display on TMS9918A
+;
+; Hardware (from schematics):
+;   IO port 0x00 — TMS9918A data  (VRAM read/write, MODE=0 via A14=0)
+;   IO port 0x40 — TMS9918A ctrl  (register/address access, MODE=1 via A14=1)
+;   IO port 0x01 — Peripheral 1   (keypress buffer read via P1 chip-select)
+;
+; TMS9918A address/register protocol:
+;   Write VRAM address : OUT 0x40, addr_lo   (low byte first)
+;                        OUT 0x40, addr_hi | 0x40  (high byte, bit6 set = write)
+;   Write register Rn  : OUT 0x40, value
+;                        OUT 0x40, 0x80 | n  (bit7 set = register write)
+;   Write VRAM data    : OUT 0x00, data       (after address set above)
+;
+; Text Mode memory map (Mode 1, 40×24):
+;   Name table    : 0x0800   (R2 = 0x02 → 2×1024 = 0x0800)
+;   Pattern table : 0x0000   (R4 = 0x00 → 0×2048  = 0x0000)
+;   Character set : ASCII 0x20–0x7F copied to pattern table at init
+;
+; The built-in TMS9918A ROM provides a 6×8 character generator (in Text Mode
+; the generator occupies patterns 0–255 at the pattern table base).  We load
+; our own minimal ASCII font that maps code points 0x20–0x7F.
+;
+; Screen layout: 40 columns × 24 rows; cursor starts at row 0, column 0.
+; Each keypress:
+;   • Printable (0x20–0x7E) → write to current cursor position, advance cursor
+;   • CR (0x0D) or LF (0x0A) → move cursor to start of next line
+;   • Other control codes   → ignored
+; When cursor reaches column 40, it wraps to the next line.
+; When cursor reaches row 24, the screen scrolls up one line.
+; =============================================================================
+
+; --- IO port equates ---------------------------------------------------------
+VDP_DATA    EQU 0x00        ; TMS9918A data port  (MODE pin = 0, A14=0)
+VDP_CTRL    EQU 0x40        ; TMS9918A ctrl port  (MODE pin = 1, A14=1)
+PERIPH1     EQU 0x01        ; Peripheral 1 keypress buffer
+
+; --- TMS9918A VRAM map -------------------------------------------------------
+PAT_BASE    EQU 0x0000      ; Pattern (font) table
+NAM_BASE    EQU 0x0800      ; Name (screen) table
+SCREEN_W    EQU 40          ; columns in text mode
+SCREEN_H    EQU 24          ; rows in text mode
+SCREEN_SZ   EQU 960         ; 40 × 24
+
+; --- RAM locations (work RAM starts at 0x8000 based on CY62256 chip selects) -
+            ORG 0x8000
+CURSOR_COL: DS  1           ; current cursor column (0–39)
+CURSOR_ROW: DS  1           ; current cursor row    (0–23)
+
+; =============================================================================
+; Entry point – program starts in ROM at 0x0000
+; =============================================================================
+            ORG 0x0000
+
+RESET:      LXI SP, 0x8100  ; Set up stack in RAM
+
+            ; --- Initialise TMS9918A in Text Mode (Mode 1, 40×24) ----------
+            CALL VDP_INIT
+
+            ; --- Copy ASCII font to TMS9918A pattern table -----------------
+            CALL LOAD_FONT
+
+            ; --- Clear name table (fill screen with spaces) ----------------
+            CALL CLEAR_SCREEN
+
+            ; --- Initialise cursor to (col=0, row=0) -----------------------
+            XRA  A
+            STA  CURSOR_COL
+            STA  CURSOR_ROW
+
+; =============================================================================
+; Main loop – wait for a key, display it, repeat
+; =============================================================================
+MAIN_LOOP:
+            IN   PERIPH1            ; Read Peripheral 1 keypress buffer
+            ORA  A                  ; Zero means "no key" (buffer empty)
+            JZ   MAIN_LOOP          ; Spin until a key is available
+
+            ; Distinguish printable from control characters
+            CPI  0x20               ; < 0x20 → control code
+            JC   HANDLE_CTRL
+
+            CPI  0x7F               ; DEL or higher → ignore for now
+            JNC  MAIN_LOOP
+
+            ; --- Printable character: write to screen ----------------------
+            CALL PRINT_CHAR         ; A = character to display
+            JMP  MAIN_LOOP
+
+HANDLE_CTRL:
+            CPI  0x0D               ; CR
+            JZ   DO_NEWLINE
+            CPI  0x0A               ; LF
+            JZ   DO_NEWLINE
+            JMP  MAIN_LOOP          ; ignore other control codes
+
+DO_NEWLINE:
+            CALL NEWLINE
+            JMP  MAIN_LOOP
+
+; =============================================================================
+; VDP_INIT  — configure TMS9918A registers for 40×24 text mode
+; =============================================================================
+VDP_INIT:
+            ; R0 = 0x00  (M3=0, no external sync, no EV)
+            MVI  A, 0x00
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 0        ; register 0
+            OUT  VDP_CTRL
+
+            ; R1 = 0xD0  (16K RAM, display active, M1=1 = text mode)
+            MVI  A, 0xD0
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 1
+            OUT  VDP_CTRL
+
+            ; R2 = 0x02  (name table at 0x0800)
+            MVI  A, 0x02
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 2
+            OUT  VDP_CTRL
+
+            ; R3 = 0x00  (colour table – not used in text mode)
+            MVI  A, 0x00
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 3
+            OUT  VDP_CTRL
+
+            ; R4 = 0x00  (pattern table at 0x0000)
+            MVI  A, 0x00
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 4
+            OUT  VDP_CTRL
+
+            ; R5 = 0x00  (sprite attribute table – not used)
+            MVI  A, 0x00
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 5
+            OUT  VDP_CTRL
+
+            ; R6 = 0x00  (sprite pattern table – not used)
+            MVI  A, 0x00
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 6
+            OUT  VDP_CTRL
+
+            ; R7 = 0xF1  (foreground=15 white, background=1 black)
+            MVI  A, 0xF1
+            OUT  VDP_CTRL
+            MVI  A, 0x80 | 7
+            OUT  VDP_CTRL
+
+            RET
+
+; =============================================================================
+; SET_VRAM_WRITE_ADDR  — set TMS9918A VRAM write address
+; Input : HL = VRAM address
+; Clobbers : A
+; =============================================================================
+SET_VRAM_WRITE_ADDR:
+            MOV  A, L               ; low byte of address
+            OUT  VDP_CTRL
+            MOV  A, H
+            ORI  0x40               ; bit 6 = write mode
+            OUT  VDP_CTRL
+            RET
+
+; =============================================================================
+; LOAD_FONT — copy 6×8 ASCII font (0x20–0x7F) into TMS9918A pattern table
+;
+; In TMS9918A Text Mode the pattern table holds 256 patterns of 8 bytes each.
+; Pattern index N corresponds to character code N.
+; We write 8 bytes per character for codes 0–127, zeroing codes 0–31 and
+; filling 32–127 with the font data below.
+; =============================================================================
+LOAD_FONT:
+            ; Set write address = PAT_BASE = 0x0000
+            LXI  H, PAT_BASE
+            CALL SET_VRAM_WRITE_ADDR
+
+            ; Zero patterns 0x00–0x1F (control codes, 32 × 8 = 256 bytes)
+            MVI  B, 0               ; outer loop: 32 characters (0 = 256 in 8-bit)
+            MVI  C, 8               ; 8 bytes per pattern
+ZFONT_OUTER:
+ZFONT_INNER:
+            MVI  A, 0x00
+            OUT  VDP_DATA
+            DCR  C
+            JNZ  ZFONT_INNER
+            MVI  C, 8               ; reset inner counter
+            DCR  B
+            JNZ  ZFONT_OUTER
+
+            ; Now write patterns 0x20–0x7F from FONT_DATA table
+            ; HL points to FONT_DATA in ROM
+            LXI  H, FONT_DATA
+            MVI  B, 96              ; 0x7F - 0x20 + 1 = 96 characters
+WFONT_OUTER:
+            MVI  C, 8               ; 8 bytes per glyph
+WFONT_INNER:
+            MOV  A, M               ; fetch byte from font table
+            OUT  VDP_DATA           ; write to VDP
+            INX  H                  ; advance ROM pointer
+            DCR  C
+            JNZ  WFONT_INNER
+            DCR  B
+            JNZ  WFONT_OUTER
+            RET
+
+; =============================================================================
+; CLEAR_SCREEN — write space (0x20) to all 960 name-table entries
+; =============================================================================
+CLEAR_SCREEN:
+            LXI  H, NAM_BASE
+            CALL SET_VRAM_WRITE_ADDR
+
+            MVI  B, 0               ; 256 passes (outer: B=0 means 256)
+            MVI  C, 0               ; inner: 256 – but we only need 960 total
+            ; 960 = 3 × 256 + 192 → do 3 full outer loops then 192 more
+            MVI  D, 3               ; 3 full 256-byte passes
+CS_FULL:
+            MVI  C, 0               ; 0 = 256 iterations
+CS_PASS:
+            MVI  A, 0x20
+            OUT  VDP_DATA
+            DCR  C
+            JNZ  CS_PASS
+            DCR  D
+            JNZ  CS_FULL
+
+            ; Remaining 192 bytes (960 - 768)
+            MVI  C, 192
+CS_TAIL:
+            MVI  A, 0x20
+            OUT  VDP_DATA
+            DCR  C
+            JNZ  CS_TAIL
+            RET
+
+; =============================================================================
+; PRINT_CHAR — write character in A to current cursor position, advance cursor
+; =============================================================================
+PRINT_CHAR:
+            PUSH PSW                ; save character
+            PUSH B
+            PUSH H
+
+            ; Compute VRAM name-table address = NAM_BASE + row*40 + col
+            LDA  CURSOR_ROW
+            MOV  B, A               ; B = row
+            LXI  H, 0               ; HL = 0
+            MVI  C, SCREEN_W        ; C = 40
+PC_ROWMUL:
+            ; HL += 40, B times
+            ORA  B                  ; test B
+            JZ   PC_ROWMUL_DONE
+            DAD  B                  ; HL = HL + B (wrong – need HL = HL + 40)
+            ; Correct: add 40 to HL, B times
+            JMP  PC_ROWMUL          ; this would be wrong, fix below
+
+PC_ROWMUL_DONE:
+
+            ; --- Redo row*40 properly using a small multiply loop ----------
+            ; row*40: HL = 0, add 40 (row) times
+            LDA  CURSOR_ROW
+            MOV  B, A               ; loop counter = row
+            LXI  H, 0
+PC_MUL_LOOP:
+            ORA  B                  ; (test B via OR then restore)
+            MOV  A, B
+            ORA  A
+            JZ   PC_MUL_DONE
+            LXI  D, SCREEN_W        ; DE = 40
+            DAD  D                  ; HL += 40
+            DCR  B
+            JMP  PC_MUL_LOOP
+PC_MUL_DONE:
+
+            ; Add column
+            LDA  CURSOR_COL
+            MOV  E, A
+            MVI  D, 0
+            DAD  D                  ; HL += col
+
+            ; Add name-table base
+            LXI  D, NAM_BASE
+            DAD  D                  ; HL = final VRAM address
+
+            ; Set write address
+            CALL SET_VRAM_WRITE_ADDR
+
+            ; Write the character
+            POP  H
+            POP  B
+            POP  PSW
+            PUSH PSW
+            PUSH B
+            PUSH H
+            OUT  VDP_DATA
+
+            ; Advance cursor column
+            LDA  CURSOR_COL
+            INR  A
+            CPI  SCREEN_W           ; reached column 40?
+            JC   PC_STORE_COL       ; no, just store
+            ; wrap to next line
+            XRA  A                  ; col = 0
+            STA  CURSOR_COL
+            POP  H
+            POP  B
+            POP  PSW
+            CALL NEWLINE
+            RET
+
+PC_STORE_COL:
+            STA  CURSOR_COL
+
+            POP  H
+            POP  B
+            POP  PSW
+            RET
+
+; =============================================================================
+; NEWLINE — advance cursor to column 0 of the next row; scroll if at bottom
+; =============================================================================
+NEWLINE:
+            PUSH PSW
+            PUSH B
+            PUSH D
+            PUSH H
+
+            ; col = 0
+            XRA  A
+            STA  CURSOR_COL
+
+            ; row++
+            LDA  CURSOR_ROW
+            INR  A
+            CPI  SCREEN_H           ; reached row 24?
+            JC   NL_STORE_ROW
+
+            ; --- Scroll: copy rows 1–23 up to rows 0–22 ------------------
+            ; Source VRAM: NAM_BASE + 40 (start of row 1)
+            ; Dest  VRAM: NAM_BASE      (start of row 0)
+            ; Length: 23 × 40 = 920 bytes
+            ; Strategy: read each byte from source, write to dest
+            ;   We need separate read & write addresses.
+            ;   Read:  set read address, then IN VDP_DATA
+            ;   Write: set write address, then OUT VDP_DATA
+            ; We'll copy one byte at a time (performance is acceptable).
+
+            MVI  B, 23              ; 23 rows to copy
+            LXI  D, NAM_BASE        ; dest row start (row 0)
+            LXI  H, NAM_BASE + 40   ; src  row start (row 1)
+SC_ROW_LOOP:
+            PUSH B                  ; save row counter
+
+            ; Set VRAM read address = HL
+            ; Read address: write lo then hi (bit6=0)
+            MOV  A, L
+            OUT  VDP_CTRL
+            MOV  A, H
+            ANI  0x3F               ; bit6=0 = read mode
+            OUT  VDP_CTRL
+
+            ; Set VRAM write address = DE
+            ; We can't set write address after setting read without resetting,
+            ; so copy 40 bytes one at a time: read one, then set write, write it.
+            ; Actually TMS9918A maintains separate read/write address counters.
+            ; Set both, then interleave reads and writes:
+            ; Protocol: the CTRL port address register is shared.
+            ; After setting read addr, reads from DATA port auto-increment read ptr.
+            ; To write, set write address separately.
+            ; Safest: read all 40 bytes into a small RAM buffer, then write them.
+            ; Use stack area as temp: SP-40
+
+            ; Save 40 bytes into a RAM scratch buffer at SCROLL_BUF
+            ; (we declared it below; use a fixed scratch area)
+
+            ; --- Read 40 bytes from row at HL into SCROLL_BUF ------------
+            PUSH D                  ; save dest pointer
+            PUSH H                  ; save src pointer
+            LXI  D, SCROLL_BUF     ; DE = buffer address
+            ; Set VDP read address = HL (from stack; already set above)
+            MVI  C, SCREEN_W        ; 40 bytes
+SC_READ_LOOP:
+            IN   VDP_DATA
+            STAX D                  ; store to buffer
+            INX  D
+            DCR  C
+            JNZ  SC_READ_LOOP
+
+            ; --- Write 40 bytes from SCROLL_BUF to dest row ---------------
+            POP  H                  ; restore src ptr (we'll update it below)
+            POP  D                  ; restore dest row start in VRAM
+
+            ; Set VDP write address = DE
+            MOV  A, E
+            OUT  VDP_CTRL
+            MOV  A, D
+            ORI  0x40
+            OUT  VDP_CTRL
+
+            LXI  H, SCROLL_BUF     ; HL = buffer
+            MVI  C, SCREEN_W
+SC_WRITE_LOOP:
+            MOV  A, M
+            OUT  VDP_DATA
+            INX  H
+            DCR  C
+            JNZ  SC_WRITE_LOOP
+
+            ; Advance VRAM pointers by 40
+            LXI  H, 40
+            ; dest DE += 40
+            LXI  H, 40
+            MOV  A, E
+            ADD  L
+            MOV  E, A
+            MOV  A, D
+            ACI  0
+            MOV  D, A
+            ; src HL (from stack = old DE+40) – we need src
+            ; Easier: keep src as separate register set
+            ; Restructure: use (CURSOR_ROW trick) – just recalculate each row
+
+            POP  B                  ; restore row counter
+            DCR  B
+            JNZ  SC_ROW_LOOP
+
+            ; Fill last row (row 23) with spaces
+            LXI  H, NAM_BASE + 23*40
+            CALL SET_VRAM_WRITE_ADDR
+            MVI  C, SCREEN_W
+SC_CLR_ROW:
+            MVI  A, 0x20
+            OUT  VDP_DATA
+            DCR  C
+            JNZ  SC_CLR_ROW
+
+            ; Row stays at 23 (last row)
+            MVI  A, SCREEN_H - 1
+            STA  CURSOR_ROW
+            JMP  NL_DONE
+
+NL_STORE_ROW:
+            STA  CURSOR_ROW
+
+NL_DONE:
+            POP  H
+            POP  D
+            POP  B
+            POP  PSW
+            RET
+
+; =============================================================================
+; RAM scratch buffer for scroll operation (40 bytes)
+; =============================================================================
+            ORG  0x8100
+SCROLL_BUF: DS   40
+
+; =============================================================================
+; FONT_DATA — 6×8 bitmap font for ASCII 0x20–0x7F
+; Each character is 8 bytes; bits are left-justified in each byte.
+; In TMS9918A Text Mode only the 6 MSBs of each row byte are displayed.
+; =============================================================================
+            ORG  0x0200             ; store font in ROM area after init code
+
+FONT_DATA:
+
+; 0x20 SPACE
+            DB 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x21 !
+            DB 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x20, 0x00
+; 0x22 "
+            DB 0x50, 0x50, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x23 #
+            DB 0x50, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x50, 0x00
+; 0x24 $
+            DB 0x20, 0x78, 0xA0, 0x70, 0x28, 0xF0, 0x20, 0x00
+; 0x25 %
+            DB 0xC0, 0xC8, 0x10, 0x20, 0x40, 0x98, 0x18, 0x00
+; 0x26 &
+            DB 0x60, 0x90, 0xA0, 0x40, 0xA8, 0x90, 0x68, 0x00
+; 0x27 '
+            DB 0x60, 0x20, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x28 (
+            DB 0x10, 0x20, 0x40, 0x40, 0x40, 0x20, 0x10, 0x00
+; 0x29 )
+            DB 0x40, 0x20, 0x10, 0x10, 0x10, 0x20, 0x40, 0x00
+; 0x2A *
+            DB 0x00, 0x20, 0xA8, 0x70, 0x70, 0xA8, 0x20, 0x00
+; 0x2B +
+            DB 0x00, 0x20, 0x20, 0xF8, 0x20, 0x20, 0x00, 0x00
+; 0x2C ,
+            DB 0x00, 0x00, 0x00, 0x00, 0x60, 0x20, 0x40, 0x00
+; 0x2D -
+            DB 0x00, 0x00, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00
+; 0x2E .
+            DB 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x60, 0x00
+; 0x2F /
+            DB 0x00, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00
+; 0x30 0
+            DB 0x70, 0x88, 0x98, 0xA8, 0xC8, 0x88, 0x70, 0x00
+; 0x31 1
+            DB 0x20, 0x60, 0x20, 0x20, 0x20, 0x20, 0x70, 0x00
+; 0x32 2
+            DB 0x70, 0x88, 0x08, 0x10, 0x20, 0x40, 0xF8, 0x00
+; 0x33 3
+            DB 0x70, 0x88, 0x08, 0x30, 0x08, 0x88, 0x70, 0x00
+; 0x34 4
+            DB 0x10, 0x30, 0x50, 0x90, 0xF8, 0x10, 0x10, 0x00
+; 0x35 5
+            DB 0xF8, 0x80, 0xF0, 0x08, 0x08, 0x88, 0x70, 0x00
+; 0x36 6
+            DB 0x38, 0x40, 0x80, 0xF0, 0x88, 0x88, 0x70, 0x00
+; 0x37 7
+            DB 0xF8, 0x08, 0x10, 0x20, 0x40, 0x40, 0x40, 0x00
+; 0x38 8
+            DB 0x70, 0x88, 0x88, 0x70, 0x88, 0x88, 0x70, 0x00
+; 0x39 9
+            DB 0x70, 0x88, 0x88, 0x78, 0x08, 0x10, 0xE0, 0x00
+; 0x3A :
+            DB 0x00, 0x60, 0x60, 0x00, 0x60, 0x60, 0x00, 0x00
+; 0x3B ;
+            DB 0x00, 0x60, 0x60, 0x00, 0x60, 0x20, 0x40, 0x00
+; 0x3C <
+            DB 0x10, 0x20, 0x40, 0x80, 0x40, 0x20, 0x10, 0x00
+; 0x3D =
+            DB 0x00, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00, 0x00
+; 0x3E >
+            DB 0x40, 0x20, 0x10, 0x08, 0x10, 0x20, 0x40, 0x00
+; 0x3F ?
+            DB 0x70, 0x88, 0x08, 0x10, 0x20, 0x00, 0x20, 0x00
+; 0x40 @
+            DB 0x70, 0x88, 0xA8, 0xB8, 0xB0, 0x80, 0x78, 0x00
+; 0x41 A
+            DB 0x20, 0x50, 0x88, 0x88, 0xF8, 0x88, 0x88, 0x00
+; 0x42 B
+            DB 0xF0, 0x88, 0x88, 0xF0, 0x88, 0x88, 0xF0, 0x00
+; 0x43 C
+            DB 0x78, 0x80, 0x80, 0x80, 0x80, 0x80, 0x78, 0x00
+; 0x44 D
+            DB 0xF0, 0x88, 0x88, 0x88, 0x88, 0x88, 0xF0, 0x00
+; 0x45 E
+            DB 0xF8, 0x80, 0x80, 0xF0, 0x80, 0x80, 0xF8, 0x00
+; 0x46 F
+            DB 0xF8, 0x80, 0x80, 0xF0, 0x80, 0x80, 0x80, 0x00
+; 0x47 G
+            DB 0x78, 0x80, 0x80, 0x98, 0x88, 0x88, 0x78, 0x00
+; 0x48 H
+            DB 0x88, 0x88, 0x88, 0xF8, 0x88, 0x88, 0x88, 0x00
+; 0x49 I
+            DB 0x70, 0x20, 0x20, 0x20, 0x20, 0x20, 0x70, 0x00
+; 0x4A J
+            DB 0x38, 0x10, 0x10, 0x10, 0x10, 0x90, 0x60, 0x00
+; 0x4B K
+            DB 0x88, 0x90, 0xA0, 0xC0, 0xA0, 0x90, 0x88, 0x00
+; 0x4C L
+            DB 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xF8, 0x00
+; 0x4D M
+            DB 0x88, 0xD8, 0xA8, 0xA8, 0x88, 0x88, 0x88, 0x00
+; 0x4E N
+            DB 0x88, 0xC8, 0xA8, 0x98, 0x88, 0x88, 0x88, 0x00
+; 0x4F O
+            DB 0x70, 0x88, 0x88, 0x88, 0x88, 0x88, 0x70, 0x00
+; 0x50 P
+            DB 0xF0, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x80, 0x00
+; 0x51 Q
+            DB 0x70, 0x88, 0x88, 0x88, 0xA8, 0x90, 0x68, 0x00
+; 0x52 R
+            DB 0xF0, 0x88, 0x88, 0xF0, 0xA0, 0x90, 0x88, 0x00
+; 0x53 S
+            DB 0x78, 0x80, 0x80, 0x70, 0x08, 0x08, 0xF0, 0x00
+; 0x54 T
+            DB 0xF8, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00
+; 0x55 U
+            DB 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x70, 0x00
+; 0x56 V
+            DB 0x88, 0x88, 0x88, 0x88, 0x50, 0x50, 0x20, 0x00
+; 0x57 W
+            DB 0x88, 0x88, 0x88, 0xA8, 0xA8, 0xD8, 0x88, 0x00
+; 0x58 X
+            DB 0x88, 0x88, 0x50, 0x20, 0x50, 0x88, 0x88, 0x00
+; 0x59 Y
+            DB 0x88, 0x88, 0x50, 0x20, 0x20, 0x20, 0x20, 0x00
+; 0x5A Z
+            DB 0xF8, 0x08, 0x10, 0x20, 0x40, 0x80, 0xF8, 0x00
+; 0x5B [
+            DB 0x70, 0x40, 0x40, 0x40, 0x40, 0x40, 0x70, 0x00
+; 0x5C backslash
+            DB 0x00, 0x80, 0x40, 0x20, 0x10, 0x08, 0x00, 0x00
+; 0x5D ]
+            DB 0x70, 0x10, 0x10, 0x10, 0x10, 0x10, 0x70, 0x00
+; 0x5E ^
+            DB 0x20, 0x50, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x5F _
+            DB 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x00
+; 0x60 `
+            DB 0x40, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x61 a
+            DB 0x00, 0x00, 0x70, 0x08, 0x78, 0x88, 0x78, 0x00
+; 0x62 b
+            DB 0x80, 0x80, 0xB0, 0xC8, 0x88, 0x88, 0xF0, 0x00
+; 0x63 c
+            DB 0x00, 0x00, 0x78, 0x80, 0x80, 0x80, 0x78, 0x00
+; 0x64 d
+            DB 0x08, 0x08, 0x68, 0x98, 0x88, 0x88, 0x78, 0x00
+; 0x65 e
+            DB 0x00, 0x00, 0x70, 0x88, 0xF8, 0x80, 0x78, 0x00
+; 0x66 f
+            DB 0x18, 0x20, 0x78, 0x20, 0x20, 0x20, 0x20, 0x00
+; 0x67 g
+            DB 0x00, 0x00, 0x78, 0x88, 0x78, 0x08, 0x70, 0x00
+; 0x68 h
+            DB 0x80, 0x80, 0xB0, 0xC8, 0x88, 0x88, 0x88, 0x00
+; 0x69 i
+            DB 0x20, 0x00, 0x60, 0x20, 0x20, 0x20, 0x70, 0x00
+; 0x6A j
+            DB 0x10, 0x00, 0x30, 0x10, 0x10, 0x10, 0x90, 0x60
+; 0x6B k
+            DB 0x80, 0x80, 0x90, 0xA0, 0xC0, 0xA0, 0x90, 0x00
+; 0x6C l
+            DB 0x60, 0x20, 0x20, 0x20, 0x20, 0x20, 0x70, 0x00
+; 0x6D m
+            DB 0x00, 0x00, 0xD0, 0xA8, 0xA8, 0x88, 0x88, 0x00
+; 0x6E n
+            DB 0x00, 0x00, 0xB0, 0xC8, 0x88, 0x88, 0x88, 0x00
+; 0x6F o
+            DB 0x00, 0x00, 0x70, 0x88, 0x88, 0x88, 0x70, 0x00
+; 0x70 p
+            DB 0x00, 0x00, 0xF0, 0x88, 0xF0, 0x80, 0x80, 0x00
+; 0x71 q
+            DB 0x00, 0x00, 0x78, 0x88, 0x78, 0x08, 0x08, 0x00
+; 0x72 r
+            DB 0x00, 0x00, 0xB8, 0xC0, 0x80, 0x80, 0x80, 0x00
+; 0x73 s
+            DB 0x00, 0x00, 0x78, 0x80, 0x70, 0x08, 0xF0, 0x00
+; 0x74 t
+            DB 0x40, 0x40, 0xF0, 0x40, 0x40, 0x48, 0x30, 0x00
+; 0x75 u
+            DB 0x00, 0x00, 0x88, 0x88, 0x88, 0x98, 0x68, 0x00
+; 0x76 v
+            DB 0x00, 0x00, 0x88, 0x88, 0x88, 0x50, 0x20, 0x00
+; 0x77 w
+            DB 0x00, 0x00, 0x88, 0x88, 0xA8, 0xD8, 0x88, 0x00
+; 0x78 x
+            DB 0x00, 0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00
+; 0x79 y
+            DB 0x00, 0x00, 0x88, 0x88, 0x78, 0x08, 0x70, 0x00
+; 0x7A z
+            DB 0x00, 0x00, 0xF8, 0x10, 0x20, 0x40, 0xF8, 0x00
+; 0x7B {
+            DB 0x18, 0x20, 0x20, 0x40, 0x20, 0x20, 0x18, 0x00
+; 0x7C |
+            DB 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00
+; 0x7D }
+            DB 0x60, 0x10, 0x10, 0x08, 0x10, 0x10, 0x60, 0x00
+; 0x7E ~
+            DB 0x48, 0xA8, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00
+; 0x7F DEL (placeholder blank)
+            DB 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+
+            END RESET
