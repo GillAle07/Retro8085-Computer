@@ -251,24 +251,8 @@ PRINT_CHAR:
             LDA  CURSOR_ROW
             MOV  B, A               ; B = row
             LXI  H, 0               ; HL = 0
-            MVI  C, SCREEN_W        ; C = 40
-PC_ROWMUL:
-            ; HL += 40, B times
-            ORA  B                  ; test B
-            JZ   PC_ROWMUL_DONE
-            DAD  B                  ; HL = HL + B (wrong – need HL = HL + 40)
-            ; Correct: add 40 to HL, B times
-            JMP  PC_ROWMUL          ; this would be wrong, fix below
-
-PC_ROWMUL_DONE:
-
-            ; --- Redo row*40 properly using a small multiply loop ----------
-            ; row*40: HL = 0, add 40 (row) times
-            LDA  CURSOR_ROW
-            MOV  B, A               ; loop counter = row
-            LXI  H, 0
+            ; --- Compute row*40 with a bounded repeated-add loop -----------
 PC_MUL_LOOP:
-            ORA  B                  ; (test B via OR then restore)
             MOV  A, B
             ORA  A
             JZ   PC_MUL_DONE
