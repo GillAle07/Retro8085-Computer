@@ -11,6 +11,73 @@ A custom 8-bit computer project built around the Intel 8085AH microprocessor. Th
 - **Peripheral expansion:** Two peripheral ports intended to expose both processor buses and all processor control inputs and outputs.
 - **Video expansion:** A graphics card intended to connect directly to the main board and receive +5 V and ground through its connector. The TMS9918A-based card is specified as having 16 KB of VRAM.
 
+## Main computer block diagram
+
+This high-level diagram summarizes the main-board schematic and the connected graphics-card design. It shows functional relationships rather than every gate or connector pin; the exact U6/U7 EEPROM lookup contents and the board-to-board video pin mapping are not included in the repository.
+
+```mermaid
+flowchart LR
+	CLOCK["Crystal and clock network"] --> CPU["U1 · Intel 8085AH"]
+	RESET["Reset network and reset button"] --> CPU
+
+	CPU -->|"AD0–AD7 and ALE"| LATCH["U8 · 74LS373<br/>low-address latch"]
+	LATCH -->|"A0–A7"| ABUS["Address bus A0–A15"]
+	CPU -->|"A8–A15"| ABUS
+	CPU <-->|"AD0–AD7 during data phase"| DBUS["Data bus D0–D7"]
+
+	CPU -->|"A15, status and control signals"| DEC["U6 · 28C16<br/>memory/peripheral decode"]
+	DEC -->|"ROM1 / ROM2 chip selects"| ROM["ROM space<br/>U4 + U5 · 2 × 32 KB"]
+	DEC -->|"RAM1 / RAM2 chip selects"| RAM["RAM space<br/>U2 + U3 · 2 × 32 KB"]
+	ABUS --> ROM
+	ABUS --> RAM
+	DBUS <--> ROM
+	DBUS <--> RAM
+
+	DEC -->|"Peripheral select"| PDEC["U7 · 28C512<br/>peripheral decode"]
+	PDEC -->|"P1 / P2"| PORTS["J3 · Peripheral 1<br/>J1 · Peripheral 2"]
+	ABUS --> PORTS
+	DBUS <--> PORTS
+	CPU -->|"control and status"| PORTS
+
+	CPU -->|"video control / address"| VIDEOIF["74-series video interface<br/>and J2 · VID connector"]
+	DBUS <-->|"video data"| VIDEOIF
+	VIDEOIF <-->|"direct board connection"| CARD["TMS9918A graphics card<br/>VDP · VRAM · video output"]
+```
+
+## Main-board memory map
+
+The computer has separate 64-KiB ROM and RAM spaces. The CPU/control decode selects which space is active; within either selected space, A15 chooses one of its two 32-KiB devices, while A0–A14 address locations inside that device. Thus the same CPU address range can refer to ROM or RAM depending on the active space-select signals. This diagram reflects the described design intent; see the caveat immediately below it.
+
+```mermaid
+flowchart TB
+	CYCLE["CPU memory cycle<br/>A15–A0 + status/control"] --> U6["U6 · 28C16<br/>decode / chip selects"]
+	LOWADDR["A0–A14<br/>address within selected 32-KiB device"]
+
+	U6 -->|"ROM select + A15 = 0"| RLOW
+	U6 -->|"ROM select + A15 = 1"| RHIGH
+	U6 -->|"RAM select + A15 = 0"| MLOW
+	U6 -->|"RAM select + A15 = 1"| MHIGH
+
+	subgraph ROMSPACE["ROM address space · 64 KiB total"]
+		direction TB
+		RLOW["0000–7FFF · 32 KiB<br/>one of U4/U5"]
+		RHIGH["8000–FFFF · 32 KiB<br/>one of U4/U5"]
+	end
+
+	subgraph RAMSPACE["RAM address space · 64 KiB total"]
+		direction TB
+		MLOW["0000–7FFF · 32 KiB<br/>one of U2/U3"]
+		MHIGH["8000–FFFF · 32 KiB<br/>one of U2/U3"]
+	end
+
+	LOWADDR --> RLOW
+	LOWADDR --> RHIGH
+	LOWADDR --> MLOW
+	LOWADDR --> MHIGH
+```
+
+The schematic identifies ROM1/ROM2 and RAM1/RAM2 select nets and connects A15 and CPU status/control signals to U6. The programmed contents of U6 are not in the repository, so the exact correspondence between each named select net and the lower/upper address bank—and the precise conditions for ROM versus RAM selection—still needs confirmation from the U6 truth table or EEPROM image. The chip references in each bank are therefore shown as pairs, not assigned to a specific range. The diagram does not claim that ROM and RAM are simultaneously enabled.
+
 ## Hardware
 
 ### Main computer board
